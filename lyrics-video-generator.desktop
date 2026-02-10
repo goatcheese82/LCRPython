@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Lyrics Video Generator
+GenericName=Video Creator
+Comment=Create karaoke-style lyrics videos from LRC files and audio
+Exec=lyrics-video-generator-gui
+Icon=video-editor
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;Qt;
+Keywords=lyrics;karaoke;video;lrc;music;moviepy;
+MimeType=audio/mpeg;audio/flac;audio/x-wav;audio/ogg;
+StartupNotify=true
+StartupWMClass=lyrics-video-generator
