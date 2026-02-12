@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body>
+    <div>
+      <p begin="00:00:12.500" end="00:00:17.200">First line of lyrics</p>
+      <p begin="00:00:17.200" end="00:00:21.800">Second line of lyrics</p>
+      <p begin="00:00:21.800" end="00:00:26.500">Third line of lyrics</p>
+      <p begin="00:00:26.500" end="00:00:31.000">Fourth line of lyrics</p>
+    </div>
+  </body>
+</tt>

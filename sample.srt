@@ -1,0 +1,15 @@
+1
+00:00:12,500 --> 00:00:17,200
+First line of lyrics
+
+2
+00:00:17,200 --> 00:00:21,800
+Second line of lyrics
+
+3
+00:00:21,800 --> 00:00:26,500
+Third line of lyrics
+
+4
+00:00:26,500 --> 00:00:31,000
+Fourth line of lyrics

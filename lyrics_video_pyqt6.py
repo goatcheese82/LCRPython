@@ -23,6 +23,9 @@ except ImportError:
 from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 
+# Import subtitle parser
+from subtitle_parser import parse_subtitle_file
+
 
 class VideoGeneratorThread(QThread):
     """Background thread for video generation"""
@@ -150,22 +153,37 @@ class VideoGeneratorThread(QThread):
                 
                 if idx < len(lyrics_data) - 1:
                     next_timestamp = lyrics_data[idx + 1][0]
+                    next_text = lyrics_data[idx + 1][1]  # Get next line text
                 else:
                     next_timestamp = total_duration
+                    next_text = None  # No next line
                 
                 line_duration = next_timestamp - timestamp
                 
                 # Get speed multiplier (default to 1.0 if not set)
                 speed_multiplier = self.params.get('speed_multiplier', 1.0)
                 
+                # Animation duration (last 0.5 seconds of each line)
+                animation_duration = 0.5
+                
                 # Create frame factory
-                def make_frame_factory(lyric_text, duration, params, speed_mult):
+                def make_frame_factory(lyric_text, duration, params, speed_mult, next_lyric, anim_duration):
                     def make_frame(t):
                         # Apply speed multiplier to highlighting progression
                         adjusted_t = t * speed_mult
                         progress = min(adjusted_t / duration, 1.0)  # Cap at 100%
                         chars_highlighted = int(progress * len(lyric_text))
                         chars_highlighted = min(chars_highlighted, len(lyric_text))
+                        
+                        # Calculate animation progress
+                        # Animation starts in the last anim_duration seconds
+                        animation_start_time = duration - anim_duration
+                        if t >= animation_start_time and next_lyric:
+                            # Calculate how far through the animation we are (0.0 to 1.0)
+                            animation_progress = (t - animation_start_time) / anim_duration
+                            animation_progress = min(animation_progress, 1.0)
+                        else:
+                            animation_progress = 0.0
                         
                         return self.create_text_image(
                             lyric_text,
@@ -176,12 +194,14 @@ class VideoGeneratorThread(QThread):
                             font_size=params['font_size'],
                             bg_color=params['bg_color'],
                             text_color=params['text_color'],
-                            highlight_color=params['highlight_color']
+                            highlight_color=params['highlight_color'],
+                            next_line_text=next_lyric,
+                            animation_progress=animation_progress
                         )
                     return make_frame
                 
                 clip = VideoClip(
-                    make_frame_factory(text, line_duration, self.params, speed_multiplier),
+                    make_frame_factory(text, line_duration, self.params, speed_multiplier, next_text, animation_duration),
                     duration=line_duration
                 )
                 clip = clip.with_start(timestamp)
@@ -211,59 +231,77 @@ class VideoGeneratorThread(QThread):
         self.progress.emit("✓ MP4 video created")
     
     def parse_lrc(self, filepath):
-        """Parse LRC file"""
-        lyrics_data = []
-        with open(filepath, 'r', encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                match = re.match(r'\[(\d+):(\d+\.\d+)\](.*)', line)
-                if match:
-                    minutes = int(match.group(1))
-                    seconds = float(match.group(2))
-                    text = match.group(3).strip()
-                    total_seconds = minutes * 60 + seconds
-                    lyrics_data.append((total_seconds, text))
-        return sorted(lyrics_data, key=lambda x: x[0])
+        """Parse subtitle file (LRC, SRT, or TTML)"""
+        return parse_subtitle_file(filepath)
     
     def create_text_image(self, text, width, height, highlight_start=0, highlight_end=0,
                          font_path=None, font_size=50, bg_color=(0, 0, 0),
-                         text_color=(255, 255, 255), highlight_color=(255, 200, 0)):
-        """Create text image with word wrapping"""
+                         text_color=(255, 255, 255), highlight_color=(255, 200, 0),
+                         next_line_text=None, animation_progress=0.0):
+        """
+        Create text image with word wrapping, next line preview, and scroll animation
+        
+        animation_progress: 0.0 = normal display, 1.0 = fully transitioned to next line
+        """
         img = Image.new('RGB', (width, height), bg_color)
         draw = ImageDraw.Draw(img)
         
         try:
             if font_path and os.path.exists(font_path):
                 font = ImageFont.truetype(font_path, font_size)
+                next_font = ImageFont.truetype(font_path, int(font_size * 0.7)) if next_line_text else None
             else:
                 font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", font_size)
+                next_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", int(font_size * 0.7)) if next_line_text else None
         except:
             font = ImageFont.load_default()
+            next_font = ImageFont.load_default() if next_line_text else None
         
         # Add margins (10% on each side)
         margin = width * 0.1
         max_width = width - (2 * margin)
         
-        # Wrap text to fit within max_width
+        # Wrap current text
         lines = self.wrap_text(text, font, max_width, draw)
         
-        # Calculate total height of all lines
+        # Calculate total height of current lines
         line_heights = []
         for line in lines:
             bbox = draw.textbbox((0, 0), line, font=font)
             line_heights.append(bbox[3] - bbox[1])
         
-        total_height = sum(line_heights) + (len(lines) - 1) * (font_size * 0.3)  # Add line spacing
+        current_total_height = sum(line_heights) + (len(lines) - 1) * (font_size * 0.3)
         
-        # Start y position (centered vertically)
-        y = (height - total_height) // 2
+        # If there's a next line, wrap it too
+        next_lines = []
+        next_line_heights = []
+        if next_line_text and next_font:
+            next_lines = self.wrap_text(next_line_text, next_font, max_width, draw)
+            for line in next_lines[:1]:  # Only show first line of next text
+                bbox = draw.textbbox((0, 0), line, font=next_font)
+                next_line_heights.append(bbox[3] - bbox[1])
+        
+        # Calculate spacing
+        spacing_between = font_size * 0.5 if next_line_text else 0
+        next_total_height = sum(next_line_heights)
+        combined_height = current_total_height + spacing_between + next_total_height
+        
+        # Calculate scroll offset based on animation progress
+        # When animating, we scroll up by the height of current line + spacing
+        scroll_distance = current_total_height + spacing_between
+        scroll_offset = scroll_distance * animation_progress
+        
+        # Start y position (centered vertically for combined content)
+        base_y = (height - combined_height) // 2
+        y = base_y - scroll_offset  # Apply scroll offset
+        
+        # Calculate fade for current line (fades out as it scrolls up)
+        current_alpha = 1.0 - animation_progress
         
         # Track character position for highlighting
         char_count = 0
         
-        # Draw each line
+        # Draw current (active) lines with fade
         for line_idx, line in enumerate(lines):
             # Calculate line width for centering
             bbox = draw.textbbox((0, 0), line, font=font)
@@ -273,11 +311,14 @@ class VideoGeneratorThread(QThread):
             # Draw each character in the line
             current_x = x
             for char in line:
-                # Determine color based on highlight position
+                # Determine base color based on highlight position
                 if highlight_start <= char_count < highlight_end:
-                    color = highlight_color
+                    base_color = highlight_color
                 else:
-                    color = text_color
+                    base_color = text_color
+                
+                # Apply fade effect
+                color = tuple(int(c * current_alpha) for c in base_color)
                 
                 draw.text((current_x, y), char, font=font, fill=color)
                 
@@ -290,6 +331,41 @@ class VideoGeneratorThread(QThread):
             
             # Move to next line
             y += line_heights[line_idx] + (font_size * 0.3)
+        
+        # Draw next (preview) line if present
+        if next_lines and next_font:
+            y += spacing_between  # Add extra space between current and next
+            
+            # Calculate opacity for next line
+            # Starts at 60% (0.6) when animation_progress = 0
+            # Grows to 100% (1.0) when animation_progress = 1
+            next_alpha = 0.6 + (0.4 * animation_progress)
+            
+            # Calculate size growth for next line
+            # Starts at 70% size, grows to 100% size
+            size_multiplier = 0.7 + (0.3 * animation_progress)
+            
+            # Create interpolated font for smooth size transition
+            interpolated_font_size = int(font_size * size_multiplier)
+            try:
+                if font_path and os.path.exists(font_path):
+                    interpolated_font = ImageFont.truetype(font_path, interpolated_font_size)
+                else:
+                    interpolated_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", interpolated_font_size)
+            except:
+                interpolated_font = font
+            
+            # Apply opacity to next line color
+            next_text_color = tuple(int(c * next_alpha) for c in text_color)
+            
+            # Draw only the first line of next text
+            line = next_lines[0]
+            bbox = draw.textbbox((0, 0), line, font=interpolated_font)
+            line_width = bbox[2] - bbox[0]
+            x = (width - line_width) // 2
+            
+            # Draw the preview line
+            draw.text((x, y), line, font=interpolated_font, fill=next_text_color)
         
         return np.array(img)
     
@@ -441,11 +517,11 @@ class LyricsVideoGenerator(QMainWindow):
         group = QGroupBox("📂 Input Files")
         layout = QVBoxLayout()
         
-        # LRC File
+        # LRC/Subtitle File
         lrc_layout = QHBoxLayout()
-        lrc_layout.addWidget(QLabel("LRC Lyrics File:"))
+        lrc_layout.addWidget(QLabel("Subtitle File:"))
         self.lrc_path = QLineEdit()
-        self.lrc_path.setPlaceholderText("Select LRC lyrics file...")
+        self.lrc_path.setPlaceholderText("Select subtitle file (LRC/SRT/TTML)...")
         lrc_layout.addWidget(self.lrc_path)
         lrc_btn = QPushButton("Browse...")
         lrc_btn.clicked.connect(self.browse_lrc)
@@ -643,10 +719,10 @@ class LyricsVideoGenerator(QMainWindow):
         return widget
     
     def browse_lrc(self):
-        """Browse for LRC file"""
+        """Browse for subtitle file (LRC, SRT, or TTML)"""
         filename, _ = QFileDialog.getOpenFileName(
-            self, "Select LRC Lyrics File", "",
-            "LRC Files (*.lrc);;Text Files (*.txt);;All Files (*)"
+            self, "Select Subtitle/Lyrics File", "",
+            "Subtitle Files (*.lrc *.srt *.ttml *.xml *.dfxp);;LRC Files (*.lrc);;SRT Files (*.srt);;TTML Files (*.ttml *.xml);;All Files (*)"
         )
         if filename:
             self.lrc_path.setText(filename)
@@ -737,11 +813,11 @@ class LyricsVideoGenerator(QMainWindow):
     def validate_inputs(self):
         """Validate all inputs"""
         if not self.lrc_path.text():
-            QMessageBox.critical(self, "Error", "Please select an LRC lyrics file")
+            QMessageBox.critical(self, "Error", "Please select a subtitle file (LRC/SRT/TTML)")
             return False
         
         if not os.path.exists(self.lrc_path.text()):
-            QMessageBox.critical(self, "Error", "LRC file not found")
+            QMessageBox.critical(self, "Error", "Subtitle file not found")
             return False
         
         if not self.audio_path.text():
