@@ -16,8 +16,10 @@ from PyQt6.QtWidgets import (
     QLabel, QPushButton, QComboBox, QFileDialog, QListWidget,
     QGroupBox, QLineEdit, QCheckBox, QProgressBar, QTextEdit,
     QSpinBox, QAbstractItemView, QTabWidget, QSizePolicy,
+    QDialog, QDialogButtonBox, QSplitter,
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QFont
 
 
 # ─── Stylesheet ───────────────────────────────────────────────────────────────
@@ -421,8 +423,7 @@ class GamdlWorker(QThread):
         if self.overwrite:
             cmd.append("--overwrite")
 
-        if self.song_codec != "aac":
-            cmd.extend(["--song-codec", self.song_codec])
+        cmd.extend(["--song-codec", self.song_codec])
 
         if self.remux_mode != "ffmpeg":
             cmd.extend(["--remux-mode", self.remux_mode])
@@ -1024,6 +1025,13 @@ class AlignmentWorker(QThread):
             self.log_output.emit("  Alignment complete!\n")
             self.progress.emit(80)
 
+            # Free model and VRAM
+            del model
+            import torch, gc
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
+
             # ── Step 4: Write output files ──
             self.log_output.emit("═" * 60)
             step = "4" if self.use_vocals else "3"
@@ -1046,7 +1054,7 @@ class AlignmentWorker(QThread):
                 self.log_output.emit(f"  ✓ {srt_path}")
 
             if "ass" in self.output_formats:
-                ass_path = str(Path(self.output_dir) / f"{stem_name}_karaoke.ass")
+                ass_path = str(Path(self.output_dir) / f"{stem_name}.ass")
                 # Convert result segments to lines_data format
                 lines_for_ass = []
                 for seg in result.segments:
@@ -1070,6 +1078,14 @@ class AlignmentWorker(QThread):
                 "stable-ts not installed. Run: pip install stable-ts")
         except Exception as e:
             self.finished.emit(False, f"Error: {e}")
+        finally:
+            try:
+                import torch, gc
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                gc.collect()
+            except Exception:
+                pass
 
     def cancel(self):
         self._cancelled = True
@@ -1161,33 +1177,46 @@ class AlignmentWorker(QThread):
         return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
     @staticmethod
+    def _hex_to_ass(hex_color, alpha=0):
+        """Convert #RRGGBB hex to ASS &HAABBGGRR format."""
+        hex_color = hex_color.lstrip("#")
+        r = int(hex_color[0:2], 16)
+        g = int(hex_color[2:4], 16)
+        b = int(hex_color[4:6], 16)
+        return f"&H{alpha:02X}{b:02X}{g:02X}{r:02X}"
+
+    @staticmethod
     def _write_karaoke_ass(lines_data, path, font_name="Arial", font_size=60,
-                           res_x=1920, res_y=1080):
+                           res_x=1920, res_y=1080,
+                           font_color="#FFFFFF", highlight_color="#FFD400"):
         r"""Write ASS karaoke with 2 visible lines: active + upcoming.
 
-        Layout:
-          - Active line: center of zone (~42%), full brightness, karaoke highlight
-          - Next line: below active (~58%), dimmed
-          - Previous line: not shown (fades out when done)
-
-        Transitions:
-          - When active line finishes, it fades out in place
-          - Next line scrolls up from next_y to active_y (visible scroll)
-          - New upcoming line fades in at next_y
-          - First line appears 2s early with fade-in
+        Parenthesized lines (backing vocals / ad-libs) are displayed
+        simultaneously with their parent main line in a smaller, italic
+        style below the active position, rather than taking their own slot.
         """
         if not lines_data:
             Path(path).write_text("", encoding="utf-8")
             return
 
+        h2a = AlignmentWorker._hex_to_ass
+        # Primary = text color, Secondary = highlight (karaoke fill) color
+        primary_color = h2a(font_color, 0)
+        highlight_ass = h2a(highlight_color, 0)
+        # Dimmed versions for upcoming/backing
+        primary_dimmed = h2a(font_color, 0x55)
+        highlight_dimmed = h2a(highlight_color, 0x40)
+        outline_color = "&H00000000"
+        shadow_color = "&H80000000"
+
         center_x = res_x // 2
         active_y = int(res_y * 0.40)
+        backing_y = int(res_y * 0.48)
         next_y = int(res_y * 0.56)
-        # Exit position mirrors the distance: active_y - (next_y - active_y)
         scroll_dist = next_y - active_y
         exit_y = active_y - scroll_dist
-        transition_dur = 0.8  # base scroll duration
-        min_transition = 0.25  # minimum scroll time
+        transition_dur = 0.8
+        min_transition = 0.25
         fade_in_ms = 500
 
         header = (
@@ -1204,13 +1233,18 @@ class AlignmentWorker(QThread):
             "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
             "Alignment,MarginL,MarginR,MarginV,Encoding\n"
             f"Style: Active,{font_name},{font_size},"
-            "&H00FFFFFF,&H0000D4FF,"
-            "&H00000000,&H80000000,-1,0,0,0,"
+            f"{highlight_ass},{primary_color},"
+            f"{outline_color},{shadow_color},-1,0,0,0,"
             "100,100,0,0,1,3,1,"
             "8,0,0,0,1\n"
+            f"Style: Backing,{font_name},{int(font_size * 0.65)},"
+            f"{highlight_dimmed},{primary_dimmed},"
+            f"{outline_color},&H60000000,0,-1,0,0,"
+            "100,100,0,0,1,2,0,"
+            "8,0,0,0,1\n"
             f"Style: Upcoming,{font_name},{int(font_size * 0.85)},"
-            "&H50FFFFFF,&H50FFFFFF,"
-            "&H00000000,&H60000000,0,0,0,0,"
+            f"{primary_dimmed},{primary_dimmed},"
+            f"{outline_color},&H60000000,0,0,0,0,"
             "100,100,0,0,1,2,0,"
             "8,0,0,0,1\n"
             "\n"
@@ -1219,29 +1253,78 @@ class AlignmentWorker(QThread):
         )
 
         fmt = AlignmentWorker._fmt_ass_ts
-        events = []
-        n = len(lines_data)
 
+        # ── Pre-process: classify lines as main or backing ──
+        # A line is "backing" if its text is wrapped in parentheses
+        # Backing lines get attached to the previous main line
+        paren_re = re.compile(r'^\s*[\(\[\{].*[\)\]\}]\s*$')
+
+        main_lines = []    # indices into lines_data for main lines
+        backing_map = {}   # main_index -> [list of backing line indices]
+
+        last_main = None
         for i, line in enumerate(lines_data):
-            line_start = line["start"]
-            line_end = line["end"]
+            text = line["text"].strip()
+            if paren_re.match(text) and last_main is not None:
+                # This is a backing vocal for the previous main line
+                if last_main not in backing_map:
+                    backing_map[last_main] = []
+                backing_map[last_main].append(i)
+            else:
+                main_lines.append(i)
+                last_main = i
+
+        events = []
+        n_main = len(main_lines)
+
+        def build_karaoke(line):
+            """Build \\kf tagged text for a line.
+
+            \\kf tags are sequential — each starts when the previous ends.
+            We make them relative to the line start so highlighting begins
+            immediately, with no gap at the beginning or between words.
+            """
             words = line.get("words", [])
             plain = line["text"]
+            if not words:
+                dur_cs = max(1, int((line["end"] - line["start"]) * 100))
+                return f"{{\\kf{dur_cs}}}{plain}"
 
-            # Build karaoke text
-            if words:
-                k_text = ""
-                for w in words:
-                    dur_cs = max(1, int((w.end - w.start) * 100))
-                    k_text += f"{{\\kf{dur_cs}}}{w.word}"
-                k_text = k_text.strip()
-            else:
-                dur_cs = max(1, int((line_end - line_start) * 100))
-                k_text = f"{{\\kf{dur_cs}}}{plain}"
+            line_start = line["start"]
+            k = ""
+            cursor = line_start  # where the next \kf should start
+
+            for i, w in enumerate(words):
+                # If there's a gap before this word, assign it to this word
+                # (absorb the gap so highlighting doesn't stall)
+                word_start = w.start
+                word_end = w.end
+
+                # For the first word, always start from line_start
+                if i == 0:
+                    word_start = line_start
+
+                # Duration from cursor to this word's end
+                dur = word_end - cursor
+                dur_cs = max(1, int(dur * 100))
+                k += f"{{\\kf{dur_cs}}}{w.word}"
+                cursor = word_end
+
+            return k.strip()
+
+        for mi, idx in enumerate(main_lines):
+            line = lines_data[idx]
+            line_start = line["start"]
+            line_end = line["end"]
+            plain = line["text"]
+            k_text = build_karaoke(line)
+
+            # Find the previous main line (for transition)
+            prev_idx = main_lines[mi - 1] if mi > 0 else None
+            prev_line = lines_data[prev_idx] if prev_idx is not None else None
 
             # ── 1. Scroll into active position ──
-            if i == 0:
-                # First line: fade in at active_y, 2s early
+            if mi == 0:
                 appear = max(0, line_start - 2.0)
                 events.append(
                     f"Dialogue: 2,"
@@ -1250,22 +1333,18 @@ class AlignmentWorker(QThread):
                     f"{{\\pos({center_x},{active_y})"
                     f"\\fad(800,0)\\an8}}{plain}")
             else:
-                # Both outgoing and incoming scroll simultaneously
-                prev_end = lines_data[i - 1]["end"]
-                prev_plain = lines_data[i - 1]["text"]
+                prev_end = prev_line["end"]
+                prev_plain = prev_line["text"]
 
-                # Scroll duration: use transition_dur but clamp to available
-                # time and enforce minimum
                 available = line_start - prev_end
                 t_dur = min(transition_dur, available)
                 t_dur = max(t_dur, min_transition)
                 scroll_end = prev_end + t_dur
-                # Still can't overshoot singing start
                 scroll_end = min(scroll_end, line_start)
                 t_dur = scroll_end - prev_end
                 fade_out_ms = int(t_dur * 1000)
 
-                # Outgoing: scroll from active_y up to exit_y + fade out
+                # Outgoing
                 events.append(
                     f"Dialogue: 1,"
                     f"{fmt(prev_end)},{fmt(scroll_end)},"
@@ -1274,7 +1353,7 @@ class AlignmentWorker(QThread):
                     f",{center_x},{exit_y})"
                     f"\\fad(0,{fade_out_ms})\\an8}}{prev_plain}")
 
-                # Incoming: scroll from next_y up to active_y
+                # Incoming
                 events.append(
                     f"Dialogue: 2,"
                     f"{fmt(prev_end)},{fmt(scroll_end)},"
@@ -1282,7 +1361,6 @@ class AlignmentWorker(QThread):
                     f"{{\\move({center_x},{next_y}"
                     f",{center_x},{active_y})\\an8}}{plain}")
 
-                # Hold at active_y if there's a gap before singing
                 if scroll_end < line_start - 0.02:
                     events.append(
                         f"Dialogue: 2,"
@@ -1290,15 +1368,29 @@ class AlignmentWorker(QThread):
                         f"Active,,0,0,0,,"
                         f"{{\\pos({center_x},{active_y})\\an8}}{plain}")
 
-            # ── 2. Active: stationary with karaoke highlighting ──
+            # ── 2. Active: stationary with karaoke ──
             events.append(
                 f"Dialogue: 3,"
                 f"{fmt(line_start)},{fmt(line_end)},"
                 f"Active,,0,0,0,,"
                 f"{{\\pos({center_x},{active_y})\\an8}}{k_text}")
 
-            # ── 3. Exit scroll for last line ──
-            if i == n - 1:
+            # ── 3. Backing vocals overlay ──
+            if idx in backing_map:
+                for bi in backing_map[idx]:
+                    bline = lines_data[bi]
+                    b_start = bline["start"]
+                    b_end = bline["end"]
+                    b_k_text = build_karaoke(bline)
+                    events.append(
+                        f"Dialogue: 2,"
+                        f"{fmt(b_start)},{fmt(b_end)},"
+                        f"Backing,,0,0,0,,"
+                        f"{{\\pos({center_x},{backing_y})"
+                        f"\\fad(300,300)\\an8}}{b_k_text}")
+
+            # ── 4. Exit scroll for last main line ──
+            if mi == n_main - 1:
                 last_dur = max(min_transition, transition_dur)
                 fade_ms = int(last_dur * 1000)
                 events.append(
@@ -1309,10 +1401,10 @@ class AlignmentWorker(QThread):
                     f",{center_x},{exit_y})"
                     f"\\fad(0,{fade_ms})\\an8}}{plain}")
 
-            # ── 4. Show upcoming line during this line's singing ──
-            if i + 1 < n:
-                next_line = lines_data[i + 1]
-                next_plain = next_line["text"]
+            # ── 5. Upcoming preview (next main line, skip backing) ──
+            if mi + 1 < n_main:
+                next_main_line = lines_data[main_lines[mi + 1]]
+                next_plain = next_main_line["text"]
                 preview_start = line_start + 0.4
                 preview_end = line_end
                 if preview_start < preview_end - 0.1:
@@ -1565,11 +1657,15 @@ class KaraokeWorker(QThread):
     progress = pyqtSignal(float)
     log_output = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
+    # Emits list of (audio_path, lrc_path) after download for editing
+    lyrics_ready = pyqtSignal(list)
 
-    def __init__(self, url, output_dir, cookies_path, whisper_model,
-                 language, mp3_bitrate, resolution, font_name, env_vars):
+    def __init__(self, urls, output_dir, cookies_path, whisper_model,
+                 language, mp3_bitrate, resolution, font_name,
+                 font_color, highlight_color, bg_color,
+                 separator_model, env_vars, edit_lyrics=False):
         super().__init__()
-        self.url = url
+        self.urls = urls
         self.output_dir = output_dir
         self.cookies_path = cookies_path
         self.whisper_model = whisper_model
@@ -1577,9 +1673,17 @@ class KaraokeWorker(QThread):
         self.mp3_bitrate = mp3_bitrate
         self.resolution = resolution
         self.font_name = font_name
+        self.font_color = font_color
+        self.highlight_color = highlight_color
+        self.bg_color = bg_color
+        self.separator_model = separator_model
         self.env_vars = env_vars
+        self.edit_lyrics = edit_lyrics
         self._process = None
         self._cancelled = False
+        self._resume_event = __import__('threading').Event()
+        if not edit_lyrics:
+            self._resume_event.set()  # no pause needed
 
     def _log(self, msg):
         self.log_output.emit(msg)
@@ -1615,190 +1719,95 @@ class KaraokeWorker(QThread):
 
     def run(self):
         try:
+            import shutil
             env = os.environ.copy()
             env.update(self.env_vars)
 
             work_dir = Path(self.output_dir) / "_karaoke_work"
             work_dir.mkdir(parents=True, exist_ok=True)
             dl_dir = work_dir / "download"
-            sep_dir = work_dir / "separated"
 
-            # ── Step 1: Download song + LRC via gamdl ──
-            self._step_header(1, 5, "Downloading from Apple Music (gamdl)...")
-            self.progress.emit(2)
+            total_urls = len(self.urls)
 
-            cmd = ["gamdl"]
-            if self.cookies_path:
-                cmd.extend(["--cookies-path", self.cookies_path])
-            cmd.extend(["--output-path", str(dl_dir)])
-            cmd.extend(["--synced-lyrics-format", "lrc"])
-            cmd.append("--overwrite")
-            cmd.append(self.url)
+            # ══════════════════════════════════════════════════════════
+            #  Phase 1: Download all URLs
+            # ══════════════════════════════════════════════════════════
+            self._log(f"\n{'═' * 60}")
+            self._log(f"  Phase 1: Downloading {total_urls} URL(s) from Apple Music")
+            self._log(f"{'═' * 60}\n")
+            self.progress.emit(1)
 
-            if not self._run_cmd(cmd):
+            for ui, url in enumerate(self.urls):
                 if self._cancelled:
                     self.finished.emit(False, "Cancelled.")
-                else:
-                    self.finished.emit(False, "gamdl download failed.")
-                return
-            self.progress.emit(15)
+                    return
+                self._log(f"\n  [{ui + 1}/{total_urls}] {url}")
+                url_dl_dir = dl_dir / f"url_{ui}"
 
-            # Find the downloaded audio and LRC
-            audio_file = None
-            lrc_file = None
-            for f in dl_dir.rglob("*"):
-                if f.suffix.lower() in (".m4a", ".mp3", ".flac", ".wav", ".ogg"):
-                    audio_file = f
-                elif f.suffix.lower() == ".lrc":
-                    lrc_file = f
+                base_cmd = ["gamdl"]
+                if self.cookies_path:
+                    base_cmd.extend(["--cookies-path", self.cookies_path])
+                base_cmd.extend(["--output-path", str(url_dl_dir)])
+                base_cmd.extend(["--synced-lyrics-format", "lrc"])
+                base_cmd.append("--overwrite")
 
-            if not audio_file:
-                self.finished.emit(False, "No audio file found after download.")
-                return
-            if not lrc_file:
+                # Try AAC 256kbps first; fall back to default if unavailable
+                cmd = base_cmd + ["--song-codec", "aac", url]
+                if not self._run_cmd(cmd):
+                    if self._cancelled:
+                        self.finished.emit(False, "Cancelled.")
+                        return
+                    self._log(f"  AAC not available, retrying with default codec...")
+                    cmd = base_cmd + [url]
+                    if not self._run_cmd(cmd):
+                        if self._cancelled:
+                            self.finished.emit(False, "Cancelled.")
+                            return
+                        self._log(f"  WARNING: Download failed for URL {ui + 1}, skipping.")
+                        continue
+
+            self.progress.emit(10)
+
+            # ── Find all audio + LRC pairs ──
+            songs = []  # list of (audio_path, lrc_path)
+            audio_exts = {".m4a", ".mp3", ".flac", ".wav", ".ogg"}
+            for audio_file in sorted(dl_dir.rglob("*")):
+                if audio_file.suffix.lower() in audio_exts:
+                    # Look for matching LRC (same stem, same directory)
+                    lrc_file = audio_file.with_suffix(".lrc")
+                    if lrc_file.exists():
+                        songs.append((audio_file, lrc_file))
+                    else:
+                        # Try finding any LRC in the same directory
+                        lrc_files = list(audio_file.parent.glob("*.lrc"))
+                        if lrc_files:
+                            songs.append((audio_file, lrc_files[0]))
+                        else:
+                            self._log(f"  ⚠ No LRC for: {audio_file.name} — skipping")
+
+            if not songs:
                 self.finished.emit(False,
-                    "No LRC file found. Song may not have synced lyrics on Apple Music.")
+                    "No songs with synced lyrics found. "
+                    "Check that the songs have lyrics on Apple Music.")
                 return
 
-            song_name = audio_file.stem
-            self._log(f"\n  Audio: {audio_file.name}")
-            self._log(f"  Lyrics: {lrc_file.name}")
+            self._log(f"\n  Found {len(songs)} song(s) with lyrics.")
+            total_songs = len(songs)
 
-            # ── Step 2: Separate stems with Demucs ──
-            self._step_header(2, 5, "Separating vocals & instrumental (Demucs)...")
-            self.progress.emit(18)
-
-            cmd = ["demucs", "--two-stems=vocals", "-n", "htdemucs",
-                   "--float32", "-o", str(sep_dir), str(audio_file)]
-
-            if not self._run_cmd(cmd, env=env, progress_base=18, progress_span=32):
+            # ── Pause for lyrics editing if requested ──
+            if self.edit_lyrics:
+                self._log("\n  ⏸ Pausing for lyrics review/editing...")
+                self.lyrics_ready.emit(
+                    [(str(a), str(l)) for a, l in songs])
+                self._resume_event.wait()
                 if self._cancelled:
                     self.finished.emit(False, "Cancelled.")
-                else:
-                    self.finished.emit(False, "Demucs separation failed.")
-                return
-            self.progress.emit(50)
+                    return
+                # Re-read LRC files (user may have edited them)
+                self._log("  ▶ Resuming — lyrics accepted.")
 
-            # Find separated files
-            vocals_path = None
-            no_vocals_path = None
-            for f in sep_dir.rglob("vocals.*"):
-                vocals_path = f
-            for f in sep_dir.rglob("no_vocals.*"):
-                no_vocals_path = f
-
-            if not vocals_path or not no_vocals_path:
-                self.finished.emit(False, "Could not find separated audio files.")
-                return
-
-            self._log(f"\n  Vocals: {vocals_path.name}")
-            self._log(f"  Instrumental: {no_vocals_path.name}")
-
-            # ── Step 3: Align lyrics to vocals (stable-ts) ──
-            self._step_header(3, 5, "Aligning lyrics word-by-word (stable-ts)...")
-            self.progress.emit(52)
-
-            lyrics_text = lrc_file.read_text(encoding="utf-8")
-            lrc_lines = AlignmentWorker._parse_lrc(lyrics_text)
-            if not lrc_lines:
-                self.finished.emit(False, "Could not parse any lyrics from LRC file.")
-                return
-
-            plain_text = "\n".join(s["text"] for s in lrc_lines if s.get("text"))
-            self._log(f"  Parsed {len(lrc_lines)} lyric lines")
-            self._log(f"  Loading Whisper model '{self.whisper_model}'...")
-
-            import stable_whisper
-            model = stable_whisper.load_model(self.whisper_model)
-            self._log("  Model loaded. Running forced alignment on vocals...\n")
-            self.progress.emit(58)
-
-            result = model.align(str(vocals_path), plain_text,
-                                 language=self.language)
-            self._log("  Alignment complete!")
-            self.progress.emit(72)
-
-            # ── Remap word timestamps back onto original LRC lines ──
-            self._log("  Remapping words to original line structure...")
-            all_words = []
-            for seg in result.segments:
-                if seg.words:
-                    all_words.extend(seg.words)
-
-            karaoke_lines = []
-            word_idx = 0
-            for lrc_line in lrc_lines:
-                orig_text = lrc_line["text"]
-                orig_words_raw = orig_text.split()
-                line_words = []
-
-                # Greedily match aligned words to this original line
-                remaining = len(orig_words_raw)
-                matched = 0
-                while matched < remaining and word_idx < len(all_words):
-                    line_words.append(all_words[word_idx])
-                    word_idx += 1
-                    matched += 1
-
-                if line_words:
-                    karaoke_lines.append({
-                        "text": orig_text,
-                        "start": line_words[0].start,
-                        "end": line_words[-1].end,
-                        "words": line_words,
-                    })
-                else:
-                    # Fallback: use original LRC timestamp
-                    karaoke_lines.append({
-                        "text": orig_text,
-                        "start": lrc_line["start"],
-                        "end": lrc_line["start"] + 3.0,
-                        "words": [],
-                    })
-
-            self._log(f"  Mapped {word_idx} words across {len(karaoke_lines)} lines")
-            self.progress.emit(75)
-
-            # ── Step 4: Build karaoke video with ffmpeg ──
-            self._step_header(4, 5, "Building karaoke video (ffmpeg)...")
-            self.progress.emit(78)
-
-            final_dir = Path(self.output_dir) / song_name
-            final_dir.mkdir(parents=True, exist_ok=True)
-
-            # Write the ASS subtitle file with custom font and resolution
-            ass_path = work_dir / f"{song_name}.ass"
-            res_parts = self.resolution.split("x")
-            res_x, res_y = int(res_parts[0]), int(res_parts[1])
-            # Scale font size to resolution
-            font_size = max(36, int(60 * res_y / 1080))
-            AlignmentWorker._write_karaoke_ass(
-                karaoke_lines, str(ass_path),
-                font_name=self.font_name, font_size=font_size,
-                res_x=res_x, res_y=res_y)
-            self._log(f"  Generated ASS subtitle: {ass_path.name}")
-
-            # Write word-level LRC preserving original lines
-            lrc_out_path = final_dir / f"{song_name}_karaoke.lrc"
-            AlignmentWorker._write_word_lrc_from_lines(
-                karaoke_lines, str(lrc_out_path))
-            self._log(f"  ✓ {lrc_out_path.name}")
-
-            # Copy original LRC
-            import shutil
-            orig_lrc = final_dir / f"{song_name}_original.lrc"
-            shutil.copy2(str(lrc_file), str(orig_lrc))
-            self._log(f"  ✓ {orig_lrc.name}")
-
-            self.progress.emit(82)
-
-            # ── Step 5: Render MP4 with burned-in karaoke subs ──
-            self._step_header(5, 5, "Rendering karaoke MP4...")
-
-            output_mp4 = final_dir / f"{song_name}_karaoke.mp4"
-
-            # Detect available encoders
-            self._log("  Checking available ffmpeg encoders...")
+            # Detect ffmpeg encoders once
+            self._log("  Checking ffmpeg encoders...")
             try:
                 enc_check = subprocess.run(
                     ["ffmpeg", "-encoders"], capture_output=True, text=True)
@@ -1808,16 +1817,12 @@ class KaraokeWorker(QThread):
 
             if "libx264" in enc_list:
                 v_codec = ["libx264", "-preset", "medium", "-crf", "23"]
-                self._log("  Video encoder: libx264")
             elif "libx265" in enc_list:
                 v_codec = ["libx265", "-preset", "medium", "-crf", "28"]
-                self._log("  Video encoder: libx265")
             elif "libsvtav1" in enc_list:
                 v_codec = ["libsvtav1", "-crf", "30"]
-                self._log("  Video encoder: libsvtav1")
             else:
                 v_codec = ["mpeg4", "-q:v", "5"]
-                self._log("  Video encoder: mpeg4 (fallback)")
 
             if "aac" in enc_list:
                 a_codec = ["aac", "-b:a", f"{self.mp3_bitrate}k"]
@@ -1825,68 +1830,548 @@ class KaraokeWorker(QThread):
                 a_codec = ["libmp3lame", "-b:a", f"{self.mp3_bitrate}k"]
             elif "libvorbis" in enc_list:
                 a_codec = ["libvorbis", "-b:a", f"{self.mp3_bitrate}k"]
-                output_mp4 = output_mp4.with_suffix(".mkv")
             else:
                 a_codec = ["copy"]
-                self._log("  Audio encoder: copy (no encoder found)")
 
-            res = self.resolution
-            # Build filter string — use the file= syntax for ass filter
-            # to handle special characters in paths
-            ass_filter = f"ass=filename='{str(ass_path)}'"
+            res_parts = self.resolution.split("x")
+            res_x, res_y = int(res_parts[0]), int(res_parts[1])
+            font_size = max(36, int(60 * res_y / 1080))
 
-            cmd = [
-                "ffmpeg", "-y",
-                # Black background video
-                "-f", "lavfi", "-i",
-                f"color=c=black:s={res}:r=30:d=9999",
-                # Instrumental audio
-                "-i", str(no_vocals_path),
-                # Burn in ASS subtitles
-                "-vf", ass_filter,
-                # Match video duration to audio
-                "-shortest",
-                # Video codec
-                "-c:v"] + v_codec + [
-                "-pix_fmt", "yuv420p",
-                # Audio codec
-                "-c:a"] + a_codec + [
-                str(output_mp4),
-            ]
+            # ══════════════════════════════════════════════════════════
+            #  Phase 2: Process each song
+            # ══════════════════════════════════════════════════════════
+            completed = 0
+            failed = 0
 
-            if not self._run_cmd(cmd, env=env):
+            for si, (audio_file, lrc_file) in enumerate(songs):
                 if self._cancelled:
-                    self.finished.emit(False, "Cancelled.")
-                else:
                     self.finished.emit(False,
-                        "FFmpeg video rendering failed. "
-                        "Check that ffmpeg is from RPM Fusion "
-                        "(sudo dnf install ffmpeg --allowerasing).")
-                return
+                        f"Cancelled after {completed}/{total_songs} songs.")
+                    return
 
-            self.progress.emit(95)
+                song_name = audio_file.stem
+                # Try to get Artist - Title from audio metadata
+                try:
+                    probe = subprocess.run(
+                        ["ffprobe", "-v", "quiet", "-print_format", "json",
+                         "-show_entries", "format_tags=artist,title",
+                         str(audio_file)],
+                        capture_output=True, text=True, timeout=10)
+                    if probe.returncode == 0:
+                        import json
+                        meta = json.loads(probe.stdout)
+                        tags = meta.get("format", {}).get("tags", {})
+                        # Tags may be case-insensitive
+                        artist = tags.get("artist") or tags.get("ARTIST", "")
+                        title = tags.get("title") or tags.get("TITLE", "")
+                        if artist and title:
+                            song_name = f"{artist} - {title}"
+                        elif title:
+                            song_name = title
+                except Exception:
+                    pass
+                # Sanitize for filesystem (keep apostrophes, they're fine on Linux)
+                song_name = re.sub(r'[<>:"/\\|?*]', '_', song_name).strip()
 
-            # Cleanup temp files
+                # Per-song progress: 10% to 95%, divided among songs
+                song_base = 10 + (85 * si / total_songs)
+                song_span = 85 / total_songs
+
+                self._log(f"\n{'━' * 60}")
+                self._log(f"  Song {si + 1}/{total_songs}: {song_name}")
+                self._log(f"{'━' * 60}")
+                self._log(f"  Audio: {audio_file.name}")
+                self._log(f"  Lyrics: {lrc_file.name}")
+
+                try:
+                    # ── Step A: Separate stems ──
+                    self._log(f"\n  [A] Separating vocals & instrumental...")
+                    sep_dir = work_dir / f"separated_{si}"
+                    sep_dir.mkdir(parents=True, exist_ok=True)
+
+                    # audio-separator (soundfile) can't read m4a/aac
+                    # directly — convert to wav first if needed
+                    sep_input = audio_file
+                    if audio_file.suffix.lower() in (".m4a", ".aac", ".mp3",
+                                                      ".ogg", ".opus", ".wma"):
+                        wav_path = work_dir / f"input_{si}.wav"
+                        conv_cmd = [
+                            "ffmpeg", "-y", "-i", str(audio_file),
+                            "-acodec", "pcm_s16le", "-ar", "44100",
+                            str(wav_path),
+                        ]
+                        self._log(f"  Converting {audio_file.suffix} → WAV "
+                                  f"for separator...")
+                        if not self._run_cmd(conv_cmd, env=env):
+                            self._log(f"  ✗ FFmpeg conversion failed for "
+                                      f"{song_name}, skipping.")
+                            failed += 1
+                            continue
+                        sep_input = wav_path
+
+                    cmd = [
+                        "audio-separator", str(sep_input),
+                        "-m", self.separator_model,
+                        "--output_dir", str(sep_dir),
+                        "--output_format", "WAV",
+                        "--normalization", "0.9",
+                    ]
+
+                    self.progress.emit(song_base + song_span * 0.05)
+                    if not self._run_cmd(cmd, env=env):
+                        self._log(f"  ✗ Separation failed for {song_name}, skipping.")
+                        failed += 1
+                        continue
+                    self.progress.emit(song_base + song_span * 0.35)
+
+                    # audio-separator outputs:
+                    #   {stem}_(Vocals)_{model}.wav
+                    #   {stem}_(Instrumental)_{model}.wav
+                    vocals_path = None
+                    no_vocals_path = None
+                    for f in sep_dir.iterdir():
+                        fn = f.name.lower()
+                        if "(vocals)" in fn and f.suffix.lower() == ".wav":
+                            vocals_path = f
+                        elif ("(instrumental)" in fn or "(no_vocals)" in fn
+                              or "no_vocals" in fn) and f.suffix.lower() == ".wav":
+                            no_vocals_path = f
+
+                    # Fallback: if model outputs "Other" instead of "Instrumental"
+                    if not no_vocals_path:
+                        for f in sep_dir.iterdir():
+                            fn = f.name.lower()
+                            if "(vocals)" not in fn and f.suffix.lower() == ".wav":
+                                no_vocals_path = f
+
+                    if not vocals_path or not no_vocals_path:
+                        self._log(f"  ✗ Separated files not found for {song_name}, skipping.")
+                        failed += 1
+                        continue
+
+                    # ── Step B: Align lyrics ──
+                    self._log(f"\n  [B] Aligning lyrics word-by-word...")
+                    lyrics_text = lrc_file.read_text(encoding="utf-8")
+                    lrc_lines = AlignmentWorker._parse_lrc(lyrics_text)
+                    if not lrc_lines:
+                        self._log(f"  ✗ No lyrics parsed for {song_name}, skipping.")
+                        failed += 1
+                        continue
+
+                    plain_text = "\n".join(
+                        s["text"] for s in lrc_lines if s.get("text"))
+                    self._log(f"  Parsed {len(lrc_lines)} lyric lines")
+
+                    import stable_whisper
+                    self._log(f"  Loading Whisper model '{self.whisper_model}'...")
+                    model = stable_whisper.load_model(self.whisper_model)
+                    self._log("  Aligning...")
+                    self.progress.emit(song_base + song_span * 0.45)
+
+                    result = model.align(str(vocals_path), plain_text,
+                                         language=self.language)
+                    self._log("  Alignment complete!")
+
+                    # Free model VRAM
+                    del model
+                    import torch, gc
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    gc.collect()
+                    self.progress.emit(song_base + song_span * 0.60)
+
+                    # ── Remap words to original lines ──
+                    # 1. Match by word count with token-split fallback
+                    # 2. Anchor to original LRC timestamps when stable-ts
+                    #    misplaces a line (>2s drift from original time)
+                    all_words = []
+                    for seg in result.segments:
+                        if seg.words:
+                            all_words.extend(seg.words)
+
+                    def _strip(s):
+                        return re.sub(r'[^a-z0-9]', '', s.lower())
+
+                    karaoke_lines = []
+                    word_idx = 0
+                    prev_end = 0.0
+                    for li, lrc_line in enumerate(lrc_lines):
+                        orig_text = lrc_line["text"]
+                        orig_words = orig_text.split()
+                        n_orig = len(orig_words)
+                        lrc_start = lrc_line["start"]
+                        line_words = []
+
+                        # Take n_orig words as baseline
+                        for _ in range(n_orig):
+                            if word_idx < len(all_words):
+                                line_words.append(all_words[word_idx])
+                                word_idx += 1
+
+                        # If stable-ts split tokens, consume extras
+                        orig_stripped = _strip(orig_text)
+                        got_stripped = _strip(
+                            " ".join(w.word for w in line_words))
+                        extras = 0
+                        while (len(got_stripped) < len(orig_stripped) - 2
+                               and word_idx < len(all_words)
+                               and extras < 3):
+                            line_words.append(all_words[word_idx])
+                            got_stripped = _strip(
+                                " ".join(w.word for w in line_words))
+                            word_idx += 1
+                            extras += 1
+
+                        if line_words:
+                            aligned_start = line_words[0].start
+                            aligned_end = line_words[-1].end
+
+                            drift = aligned_start - lrc_start
+                            self._log(f"    L{li:02d} lrc={lrc_start:.2f}s "
+                                      f"align={aligned_start:.2f}s "
+                                      f"drift={drift:+.2f}s "
+                                      f"words={len(line_words)}/{n_orig} "
+                                      f"'{orig_text[:40]}'")
+
+                            if abs(drift) > 2.0:
+                                self._log(f"         ↳ Re-anchoring (drift {drift:+.2f}s)")
+                                for w in line_words:
+                                    w.start = w.start - drift
+                                    w.end = w.end - drift
+                                aligned_start = line_words[0].start
+                                aligned_end = line_words[-1].end
+
+                            # ── Sanitize word timestamps within line ──
+                            # Determine the expected time window for this line
+                            next_lrc_ts = (lrc_lines[li + 1]["start"]
+                                           if li + 1 < len(lrc_lines)
+                                           else None)
+                            line_deadline = (next_lrc_ts if next_lrc_ts
+                                             else aligned_start + 10.0)
+                            # Words should fall between aligned_start and
+                            # line_deadline. Flag any that jump outside.
+                            needs_fix = False
+                            for wi, w in enumerate(line_words):
+                                if (w.start < aligned_start - 0.5
+                                        or w.start > line_deadline
+                                        or w.end > line_deadline + 2.0):
+                                    needs_fix = True
+                                    break
+                                # Check for huge gap to next word
+                                if wi < len(line_words) - 1:
+                                    nw = line_words[wi + 1]
+                                    if nw.start - w.end > 5.0:
+                                        needs_fix = True
+                                        break
+                            # Also check if all words are bunched (same time)
+                            if len(line_words) > 2:
+                                unique_starts = len(set(
+                                    round(w.start, 2) for w in line_words))
+                                if unique_starts <= 2:
+                                    needs_fix = True
+
+                            if needs_fix:
+                                # Redistribute words evenly across the line
+                                line_dur = line_deadline - aligned_start
+                                # Use 80% of available time for words
+                                word_dur = (line_dur * 0.8) / max(
+                                    len(line_words), 1)
+                                self._log(f"         ↳ Fixing word times "
+                                          f"(redistributing {len(line_words)}"
+                                          f" words over {line_dur:.1f}s)")
+                                for wi, w in enumerate(line_words):
+                                    w.start = aligned_start + wi * word_dur
+                                    w.end = w.start + word_dur * 0.95
+                                aligned_end = line_words[-1].end
+
+                            # Also ensure line doesn't start before the
+                            # previous line ends (prevent overlap)
+                            if karaoke_lines:
+                                prev_end = karaoke_lines[-1]["end"]
+                                if aligned_start < prev_end:
+                                    shift = prev_end - aligned_start + 0.05
+                                    for w in line_words:
+                                        w.start += shift
+                                        w.end += shift
+                                    aligned_start = line_words[0].start
+                                    aligned_end = line_words[-1].end
+
+                            # Ensure we don't extend past the next line
+                            if next_lrc_ts and aligned_end > next_lrc_ts:
+                                aligned_end = next_lrc_ts - 0.05
+
+                            karaoke_lines.append({
+                                "text": orig_text,
+                                "start": aligned_start,
+                                "end": aligned_end,
+                                "words": line_words,
+                            })
+                        else:
+                            # No words matched — use original LRC time
+                            next_start = (lrc_lines[li + 1]["start"]
+                                          if li + 1 < len(lrc_lines)
+                                          else lrc_start + 3.0)
+                            karaoke_lines.append({
+                                "text": orig_text,
+                                "start": lrc_start,
+                                "end": next_start - 0.05,
+                                "words": [],
+                            })
+
+                    # ── Step C: Generate ASS + LRC ──
+                    self._log(f"\n  [C] Generating subtitle files...")
+                    final_dir = Path(self.output_dir) / song_name
+                    final_dir.mkdir(parents=True, exist_ok=True)
+
+                    # Use a simple temp name for ASS to avoid ffmpeg
+                    # filter path escaping issues with apostrophes etc.
+                    ass_path = work_dir / f"subtitle_{si}.ass"
+                    AlignmentWorker._write_karaoke_ass(
+                        karaoke_lines, str(ass_path),
+                        font_name=self.font_name, font_size=font_size,
+                        res_x=res_x, res_y=res_y,
+                        font_color=self.font_color,
+                        highlight_color=self.highlight_color)
+
+                    lrc_out = final_dir / f"{song_name}.lrc"
+                    AlignmentWorker._write_word_lrc_from_lines(
+                        karaoke_lines, str(lrc_out))
+
+                    orig_lrc = final_dir / f"{song_name}_original.lrc"
+                    shutil.copy2(str(lrc_file), str(orig_lrc))
+                    self.progress.emit(song_base + song_span * 0.70)
+
+                    # ── Step D: Render MP4 ──
+                    self._log(f"\n  [D] Rendering karaoke video...")
+                    output_mp4 = final_dir / f"{song_name}.mp4"
+                    ass_filter = f"ass='{str(ass_path)}'"
+
+                    cmd = [
+                        "ffmpeg", "-y",
+                        "-f", "lavfi", "-i",
+                        f"color=c={self.bg_color}:s={self.resolution}:r=30:d=9999",
+                        "-i", str(no_vocals_path),
+                        "-vf", ass_filter,
+                        "-shortest",
+                        "-c:v"] + v_codec + [
+                        "-pix_fmt", "yuv420p",
+                        "-c:a"] + a_codec + [
+                        str(output_mp4),
+                    ]
+
+                    if not self._run_cmd(cmd, env=env):
+                        self._log(f"  ✗ FFmpeg failed for {song_name}, skipping.")
+                        failed += 1
+                        continue
+
+                    self.progress.emit(song_base + song_span * 0.95)
+                    completed += 1
+                    self._log(f"\n  ✓ {output_mp4.name}")
+
+                    # Clean up per-song temp files
+                    shutil.rmtree(str(sep_dir), ignore_errors=True)
+                    if ass_path.exists():
+                        ass_path.unlink()
+
+                except Exception as e:
+                    self._log(f"  ✗ Error processing {song_name}: {e}")
+                    failed += 1
+                    continue
+
+            # Final cleanup
             self._log(f"\n  Cleaning up working files...")
             shutil.rmtree(str(work_dir), ignore_errors=True)
 
             self.progress.emit(100)
-            self.finished.emit(True,
-                f"Done! Karaoke video saved to: {output_mp4}")
+            msg = f"Done! {completed}/{total_songs} karaoke video(s) created."
+            if failed > 0:
+                msg += f" ({failed} failed)"
+            self.finished.emit(completed > 0, msg)
 
         except ImportError:
             self.finished.emit(False,
                 "stable-ts not installed. Run: pip install stable-ts")
         except Exception as e:
             self.finished.emit(False, f"Error: {e}")
+        finally:
+            try:
+                import torch, gc
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                gc.collect()
+            except Exception:
+                pass
 
     def cancel(self):
         self._cancelled = True
+        self._resume_event.set()  # unblock if paused
         if self._process and self._process.poll() is None:
             self._process.terminate()
 
+    def resume(self):
+        """Resume after lyrics editing pause."""
+        self._resume_event.set()
 
-# ─── Karaoke Tab ──────────────────────────────────────────────────────────────
+
+# ─── Lyrics Editor Dialog ────────────────────────────────────────────────────
+
+class LyricsEditorDialog(QDialog):
+    """Modal dialog for editing LRC lyrics before alignment."""
+
+    def __init__(self, songs, parent=None):
+        """songs: list of (audio_path, lrc_path) tuples"""
+        super().__init__(parent)
+        self.setWindowTitle("Edit Lyrics Before Alignment")
+        self.setMinimumSize(700, 600)
+        self.resize(800, 700)
+        self.songs = songs
+        self.editors = []  # list of (lrc_path, QTextEdit)
+        self._active_editor = None  # currently visible editor
+
+        layout = QVBoxLayout(self)
+
+        info = QLabel(
+            "Review and edit lyrics for each song below. "
+            "Fix incorrect words, remove unwanted lines, etc. "
+            "Timestamps in [mm:ss.xx] format will be preserved. "
+            "Click Continue when ready to proceed with alignment.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #a1a1aa; font-size: 11px; padding: 4px;")
+        layout.addWidget(info)
+
+        # ── Find & Replace bar ──
+        fr_row = QHBoxLayout()
+        fr_row.addWidget(QLabel("Find:"))
+        self.find_entry = QLineEdit()
+        self.find_entry.setPlaceholderText("Search text...")
+        self.find_entry.returnPressed.connect(self._find_next)
+        fr_row.addWidget(self.find_entry, stretch=1)
+
+        fr_row.addWidget(QLabel("Replace:"))
+        self.replace_entry = QLineEdit()
+        self.replace_entry.setPlaceholderText("Replacement...")
+        fr_row.addWidget(self.replace_entry, stretch=1)
+
+        find_btn = QPushButton("Find")
+        find_btn.setFixedWidth(60)
+        find_btn.clicked.connect(self._find_next)
+        fr_row.addWidget(find_btn)
+
+        replace_btn = QPushButton("Replace")
+        replace_btn.setFixedWidth(70)
+        replace_btn.clicked.connect(self._replace_one)
+        fr_row.addWidget(replace_btn)
+
+        replace_all_btn = QPushButton("All")
+        replace_all_btn.setFixedWidth(40)
+        replace_all_btn.setToolTip("Replace all occurrences")
+        replace_all_btn.clicked.connect(self._replace_all)
+        fr_row.addWidget(replace_all_btn)
+
+        self.match_case_check = QCheckBox("Aa")
+        self.match_case_check.setToolTip("Match case")
+        self.match_case_check.setFixedWidth(36)
+        fr_row.addWidget(self.match_case_check)
+
+        layout.addLayout(fr_row)
+
+        # ── Editor(s) ──
+        if len(songs) == 1:
+            audio_path, lrc_path = songs[0]
+            label = QLabel(f"🎵 {audio_path.stem}")
+            label.setStyleSheet("font-weight: bold; font-size: 13px;")
+            layout.addWidget(label)
+
+            editor = QTextEdit()
+            editor.setFont(QFont("Monospace", 10))
+            editor.setPlainText(lrc_path.read_text(encoding="utf-8"))
+            layout.addWidget(editor, stretch=1)
+            self.editors.append((lrc_path, editor))
+            self._active_editor = editor
+        else:
+            from PyQt6.QtWidgets import QTabWidget
+            self._tabs = QTabWidget()
+            for audio_path, lrc_path in songs:
+                editor = QTextEdit()
+                editor.setFont(QFont("Monospace", 10))
+                editor.setPlainText(lrc_path.read_text(encoding="utf-8"))
+                self._tabs.addTab(editor, audio_path.stem[:40])
+                self.editors.append((lrc_path, editor))
+            self._active_editor = self.editors[0][1]
+            self._tabs.currentChanged.connect(self._on_tab_changed)
+            layout.addWidget(self._tabs, stretch=1)
+
+        # Buttons
+        btn_box = QDialogButtonBox()
+        continue_btn = QPushButton("Continue →")
+        continue_btn.setObjectName("actionBtn")
+        continue_btn.setFixedWidth(140)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setFixedWidth(100)
+        btn_box.addButton(continue_btn, QDialogButtonBox.ButtonRole.AcceptRole)
+        btn_box.addButton(cancel_btn, QDialogButtonBox.ButtonRole.RejectRole)
+        btn_box.accepted.connect(self.accept)
+        btn_box.rejected.connect(self.reject)
+        layout.addWidget(btn_box)
+
+    def _on_tab_changed(self, idx):
+        if 0 <= idx < len(self.editors):
+            self._active_editor = self.editors[idx][1]
+
+    def _get_find_flags(self):
+        from PyQt6.QtGui import QTextDocument
+        flags = QTextDocument.FindFlag(0)
+        if self.match_case_check.isChecked():
+            flags |= QTextDocument.FindFlag.FindCaseSensitively
+        return flags
+
+    def _find_next(self):
+        text = self.find_entry.text()
+        if not text or not self._active_editor:
+            return
+        flags = self._get_find_flags()
+        if not self._active_editor.find(text, flags):
+            # Wrap around: move cursor to start and try again
+            cursor = self._active_editor.textCursor()
+            cursor.movePosition(cursor.MoveOperation.Start)
+            self._active_editor.setTextCursor(cursor)
+            self._active_editor.find(text, flags)
+
+    def _replace_one(self):
+        text = self.find_entry.text()
+        replacement = self.replace_entry.text()
+        if not text or not self._active_editor:
+            return
+        cursor = self._active_editor.textCursor()
+        if cursor.hasSelection() and cursor.selectedText() == text:
+            cursor.insertText(replacement)
+        # Find the next occurrence
+        self._find_next()
+
+    def _replace_all(self):
+        text = self.find_entry.text()
+        replacement = self.replace_entry.text()
+        if not text or not self._active_editor:
+            return
+        content = self._active_editor.toPlainText()
+        if self.match_case_check.isChecked():
+            count = content.count(text)
+            new_content = content.replace(text, replacement)
+        else:
+            import re as _re
+            matches = list(_re.finditer(_re.escape(text), content,
+                                        _re.IGNORECASE))
+            count = len(matches)
+            new_content = _re.sub(_re.escape(text), replacement,
+                                  content, flags=_re.IGNORECASE)
+        if count > 0:
+            self._active_editor.setPlainText(new_content)
+            self.find_entry.setFocus()
+
+    def save_edits(self):
+        """Write edited text back to LRC files."""
+        for lrc_path, editor in self.editors:
+            lrc_path.write_text(editor.toPlainText(), encoding="utf-8")
 
 class KaraokeTab(QWidget):
     def __init__(self, log_box, progress_bar, status_label):
@@ -1904,20 +2389,47 @@ class KaraokeTab(QWidget):
 
         # ── Info ──
         info = QLabel(
-            "One-click karaoke: paste an Apple Music URL → downloads the song, "
-            "separates vocals, aligns lyrics word-by-word, and renders a karaoke "
-            "MP4 video with the instrumental track and highlighted lyrics.")
+            "One-click karaoke: paste Apple Music URLs (songs or albums) → "
+            "downloads, separates vocals, aligns lyrics word-by-word, and "
+            "renders karaoke MP4 videos with highlighted lyrics. "
+            "Albums will process each track automatically.")
         info.setWordWrap(True)
         info.setStyleSheet("color: #71717a; font-size: 11px; padding: 4px 0;")
         layout.addWidget(info)
 
-        # ── URL Input ──
-        url_group = QGroupBox("Apple Music URL")
-        ul = QVBoxLayout(url_group)
+        # ── URL Queue ──
+        url_group = QGroupBox("Apple Music URLs (songs or albums)")
+        url_layout = QVBoxLayout(url_group)
+
+        url_input_row = QHBoxLayout()
         self.url_entry = QLineEdit()
         self.url_entry.setPlaceholderText(
-            "Paste Apple Music song URL (single track works best)...")
-        ul.addWidget(self.url_entry)
+            "Paste an Apple Music URL and press Add (or Enter)...")
+        self.url_entry.returnPressed.connect(self._add_url)
+        url_input_row.addWidget(self.url_entry, stretch=1)
+        add_btn = QPushButton("Add")
+        add_btn.setFixedWidth(60)
+        add_btn.clicked.connect(self._add_url)
+        url_input_row.addWidget(add_btn)
+        url_layout.addLayout(url_input_row)
+
+        self.url_list = QListWidget()
+        self.url_list.setSelectionMode(
+            QListWidget.SelectionMode.ExtendedSelection)
+        self.url_list.setMinimumHeight(60)
+        self.url_list.setMaximumHeight(120)
+        url_layout.addWidget(self.url_list)
+
+        btn_row = QHBoxLayout()
+        rm_btn = QPushButton("Remove Selected")
+        rm_btn.clicked.connect(self._remove_selected)
+        btn_row.addWidget(rm_btn)
+        clr_btn = QPushButton("Clear All")
+        clr_btn.clicked.connect(lambda: self.url_list.clear())
+        btn_row.addWidget(clr_btn)
+        btn_row.addStretch()
+        url_layout.addLayout(btn_row)
+
         layout.addWidget(url_group)
 
         # ── Options ──
@@ -1990,11 +2502,82 @@ class KaraokeTab(QWidget):
         bitrate_row.addWidget(QLabel("kbps"))
         bitrate_row.addStretch()
         ql.addLayout(bitrate_row)
+
+        # ── Colors ──
+        color_row1 = QHBoxLayout()
+        color_row1.addWidget(QLabel("Text:"))
+        self.font_color_btn = QPushButton()
+        self.font_color_btn.setFixedSize(28, 28)
+        self._font_color = "#FFFFFF"
+        self._update_color_btn(self.font_color_btn, self._font_color)
+        self.font_color_btn.clicked.connect(
+            lambda: self._pick_color("font"))
+        color_row1.addWidget(self.font_color_btn)
+
+        color_row1.addWidget(QLabel("Highlight:"))
+        self.highlight_color_btn = QPushButton()
+        self.highlight_color_btn.setFixedSize(28, 28)
+        self._highlight_color = "#FFD400"
+        self._update_color_btn(self.highlight_color_btn, self._highlight_color)
+        self.highlight_color_btn.clicked.connect(
+            lambda: self._pick_color("highlight"))
+        color_row1.addWidget(self.highlight_color_btn)
+        color_row1.addStretch()
+        ql.addLayout(color_row1)
+
+        # Background
+        bg_row = QHBoxLayout()
+        bg_row.addWidget(QLabel("Background:"))
+        self.bg_combo = QComboBox()
+        self.bg_combo.addItems([
+            "Black", "Green (chroma key)", "Blue (chroma key)",
+            "Magenta (chroma key)", "Custom color"])
+        self.bg_combo.setToolTip(
+            "Black: standard background\n"
+            "Green/Blue/Magenta: for chroma key compositing\n"
+            "Custom: pick any color")
+        self.bg_combo.currentIndexChanged.connect(self._on_bg_changed)
+        bg_row.addWidget(self.bg_combo)
+        self.bg_color_btn = QPushButton()
+        self.bg_color_btn.setFixedSize(28, 28)
+        self._bg_color = "#000000"
+        self._update_color_btn(self.bg_color_btn, self._bg_color)
+        self.bg_color_btn.clicked.connect(
+            lambda: self._pick_color("bg"))
+        self.bg_color_btn.setEnabled(False)
+        bg_row.addWidget(self.bg_color_btn)
+        bg_row.addStretch()
+        ql.addLayout(bg_row)
+
         opts.addWidget(quality_group)
 
-        # Pipeline
-        pipe_group = QGroupBox("Environment")
+        # Audio Separation
+        pipe_group = QGroupBox("Audio Separation")
         pl = QVBoxLayout(pipe_group)
+
+        sep_row = QHBoxLayout()
+        sep_row.addWidget(QLabel("Model:"))
+        self.sep_model_combo = QComboBox()
+        self.sep_model_combo.setEditable(True)
+        self.sep_model_combo.addItems([
+            "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+            "model_bs_roformer_ep_368_sdr_12.9628.ckpt",
+            "vocals_mel_band_roformer.ckpt",
+            "htdemucs_ft.yaml",
+            "htdemucs.yaml",
+        ])
+        self.sep_model_combo.setCurrentIndex(0)
+        self.sep_model_combo.setToolTip(
+            "BS-RoFormer 12.97 SDR: best overall quality (default)\n"
+            "BS-RoFormer 12.96 SDR: alternative checkpoint\n"
+            "MelBand RoFormer: excellent vocals, 12.6 SDR\n"
+            "htdemucs_ft: Demucs fine-tuned (legacy, 9.2 SDR)\n"
+            "htdemucs: Demucs standard (legacy, 9.0 SDR)\n\n"
+            "You can also type any model filename from:\n"
+            "  audio-separator --list_models")
+        sep_row.addWidget(self.sep_model_combo, stretch=1)
+        pl.addLayout(sep_row)
+
         self.hsa_check = QCheckBox("HSA_OVERRIDE_GFX_VERSION = 10.3.0")
         self.hsa_check.setChecked(True)
         self.hsa_check.setToolTip("Required for AMD RDNA2 GPUs")
@@ -2029,6 +2612,13 @@ class KaraokeTab(QWidget):
 
         # ── Action Row ──
         act = QHBoxLayout()
+        self.edit_lyrics_check = QCheckBox("Edit lyrics before alignment")
+        self.edit_lyrics_check.setChecked(True)
+        self.edit_lyrics_check.setToolTip(
+            "After downloading, pause to review and edit lyrics\n"
+            "before alignment and video generation.\n"
+            "Useful for fixing incorrect words or removing junk lines.")
+        act.addWidget(self.edit_lyrics_check)
         act.addStretch()
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.setObjectName("stopBtn")
@@ -2042,6 +2632,57 @@ class KaraokeTab(QWidget):
         self.go_btn.setFixedWidth(160)
         act.addWidget(self.go_btn)
         layout.addLayout(act)
+
+    def _update_color_btn(self, btn, hex_color):
+        btn.setStyleSheet(
+            f"background-color: {hex_color}; border: 1px solid #888; "
+            f"border-radius: 4px;")
+
+    def _pick_color(self, which):
+        from PyQt6.QtWidgets import QColorDialog
+        from PyQt6.QtGui import QColor
+        if which == "font":
+            initial = QColor(self._font_color)
+        elif which == "highlight":
+            initial = QColor(self._highlight_color)
+        else:
+            initial = QColor(self._bg_color)
+        color = QColorDialog.getColor(initial, self, f"Select {which} color")
+        if color.isValid():
+            hex_c = color.name()
+            if which == "font":
+                self._font_color = hex_c
+                self._update_color_btn(self.font_color_btn, hex_c)
+            elif which == "highlight":
+                self._highlight_color = hex_c
+                self._update_color_btn(self.highlight_color_btn, hex_c)
+            else:
+                self._bg_color = hex_c
+                self._update_color_btn(self.bg_color_btn, hex_c)
+
+    def _on_bg_changed(self, idx):
+        presets = {0: "#000000", 1: "#00FF00", 2: "#0000FF", 3: "#FF00FF"}
+        if idx in presets:
+            self._bg_color = presets[idx]
+            self._update_color_btn(self.bg_color_btn, self._bg_color)
+            self.bg_color_btn.setEnabled(False)
+        else:
+            self.bg_color_btn.setEnabled(True)
+
+    def _add_url(self):
+        url = self.url_entry.text().strip()
+        if url and "apple.com" in url:
+            existing = {self.url_list.item(i).text()
+                        for i in range(self.url_list.count())}
+            if url not in existing:
+                self.url_list.addItem(url)
+            self.url_entry.clear()
+        elif url:
+            self.status_label.setText("Please enter a valid Apple Music URL.")
+
+    def _remove_selected(self):
+        for item in reversed(self.url_list.selectedItems()):
+            self.url_list.takeItem(self.url_list.row(item))
 
     def _list_fonts(self):
         """Populate font combo with fonts found on the system via fc-list."""
@@ -2079,10 +2720,17 @@ class KaraokeTab(QWidget):
             self.out_entry.setText(d)
 
     def _start(self):
-        url = self.url_entry.text().strip()
-        if not url or "apple.com" not in url:
-            self.status_label.setText("Please enter a valid Apple Music URL.")
+        # Also accept a URL typed in the entry but not yet added
+        pending = self.url_entry.text().strip()
+        if pending and "apple.com" in pending:
+            self._add_url()
+
+        if self.url_list.count() == 0:
+            self.status_label.setText("No URLs added. Paste a URL and click Add.")
             return
+
+        urls = [self.url_list.item(i).text()
+                for i in range(self.url_list.count())]
 
         env_vars = {}
         if self.hsa_check.isChecked():
@@ -2090,11 +2738,13 @@ class KaraokeTab(QWidget):
 
         self.log_box.clear()
         self.progress_bar.setValue(0)
-        self.status_label.setText("Creating karaoke — this may take a few minutes...")
+        n = len(urls)
+        self.status_label.setText(
+            f"Processing {n} URL(s) — this may take a while...")
         self._set_running(True)
 
         self.worker = KaraokeWorker(
-            url=url,
+            urls=urls,
             output_dir=self.out_entry.text(),
             cookies_path=self.cookie_entry.text(),
             whisper_model=self.model_combo.currentText(),
@@ -2102,17 +2752,42 @@ class KaraokeTab(QWidget):
             mp3_bitrate=self.bitrate_combo.currentText(),
             resolution=self.res_combo.currentText(),
             font_name=self.font_combo.currentText().strip() or "Arial",
+            font_color=self._font_color,
+            highlight_color=self._highlight_color,
+            bg_color=self._bg_color,
+            separator_model=self.sep_model_combo.currentText().strip(),
             env_vars=env_vars,
+            edit_lyrics=self.edit_lyrics_check.isChecked(),
         )
         self.worker.progress.connect(lambda v: self.progress_bar.setValue(int(v)))
         self.worker.log_output.connect(self._on_log)
         self.worker.finished.connect(self._on_finished)
+        self.worker.lyrics_ready.connect(self._on_lyrics_ready)
         self.worker.start()
 
     def _stop(self):
         if self.worker:
             self.worker.cancel()
             self.status_label.setText("Stopping...")
+
+    def _on_lyrics_ready(self, song_paths):
+        """Called when worker pauses for lyrics editing."""
+        self.status_label.setText("Edit lyrics and click Continue...")
+
+        songs = [(Path(a), Path(l)) for a, l in song_paths]
+        dialog = LyricsEditorDialog(songs, parent=self.window())
+
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            dialog.save_edits()
+            self.status_label.setText("Lyrics saved — resuming processing...")
+            if self.worker:
+                self.worker.resume()
+        else:
+            # User cancelled from the editor
+            if self.worker:
+                self.worker.cancel()
+            self.status_label.setText("Cancelled.")
+            self._set_running(False)
 
     def _on_log(self, text):
         self.log_box.append(text)
